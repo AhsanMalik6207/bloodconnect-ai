@@ -59,8 +59,10 @@ def init_db():
 
     q("""CREATE TABLE IF NOT EXISTS contacts(requester TEXT, donor TEXT,
          status TEXT DEFAULT 'Pending', PRIMARY KEY(requester, donor))""")
+    q("""CREATE TABLE IF NOT EXISTS reports(reporter TEXT, reported TEXT, reason TEXT,
+         PRIMARY KEY(reporter, reported))""")
     # Block Supabase's public Data API; the app's own database login still works
-    for table in ("users", "donors", "requests", "messages", "contacts"):
+    for table in ("users", "donors", "requests", "messages", "contacts", "reports"):
         q(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
 
@@ -112,6 +114,15 @@ def ask_contact(user, donor):
     q("INSERT INTO contacts(requester,donor) VALUES(?,?) ON CONFLICT DO NOTHING", (user, donor))
 
 
+def report_button(user, target, key):
+    with st.popover("Report"):
+        reason = st.selectbox("Reason", ["Fake profile", "Wrong number", "Asked for money",
+                                         "Harassment"], key=f"why{key}")
+        if st.button("Send report", key=f"rep{key}"):
+            q("INSERT INTO reports VALUES(?,?,?) ON CONFLICT DO NOTHING", (user, target, reason))
+            st.success("Report sent to the admin.")
+
+
 def phone_access(user, d, statuses, key):
     """Show the number only if this donor accepted this user."""
     status = statuses.get(d["username"])
@@ -129,6 +140,8 @@ def phone_access(user, d, statuses, key):
     else:
         st.button("Request phone number", key=key, on_click=ask_contact,
                   args=(user, d["username"]))
+    if d["username"] != user:
+        report_button(user, d["username"], key)
 
 
 def set_contact(requester, donor, status):
@@ -148,6 +161,7 @@ def contacts_page(user):
                       args=(r["requester"], user, "Accepted"))
             c2.button("Decline or stop sharing", key=f"n{r['requester']}", on_click=set_contact,
                       args=(r["requester"], user, "Declined"))
+            report_button(user, r["requester"], f"cr{r['requester']}")
 
 
 # ---------- Pages ----------
@@ -378,18 +392,62 @@ def home_page(user):
         st.button("Review them", on_click=go, args=("Contact requests",))
 
 
-def delete_account(user):
+def remove_user(name):
+    q("""DELETE FROM messages WHERE donor=? OR sender=? OR request_id IN
+         (SELECT id FROM requests WHERE owner=?)""", (name, name, name))
+    q("DELETE FROM contacts WHERE requester=? OR donor=?", (name, name))
+    q("DELETE FROM reports WHERE reporter=? OR reported=?", (name, name))
+    q("DELETE FROM requests WHERE owner=?", (name,))
+    q("DELETE FROM donors WHERE username=?", (name,))
+    q("DELETE FROM users WHERE username=?", (name,))
+
+
+def account_settings(user):
+    with st.expander("Change password"):
+        old = st.text_input("Current password", type="password")
+        new = st.text_input("New password (at least 8 characters)", type="password")
+        if st.button("Change password"):
+            row = q("SELECT * FROM users WHERE username=?", (user,))[0]
+            if hash_pw(old, bytes(row["salt"])) != bytes(row["pw"]) or len(new) < 8:
+                st.error("Check your current password and use 8+ characters for the new one.")
+            else:
+                salt = os.urandom(16)
+                q("UPDATE users SET salt=?, pw=? WHERE username=?",
+                  (salt, hash_pw(new, salt), user))
+                st.success("Password changed.")
     with st.expander("Delete my account"):
         sure = st.checkbox("I understand this permanently removes my data")
         if st.button("Delete account", disabled=not sure):
-            q("""DELETE FROM messages WHERE donor=? OR sender=? OR request_id IN
-                 (SELECT id FROM requests WHERE owner=?)""", (user, user, user))
-            q("DELETE FROM contacts WHERE requester=? OR donor=?", (user, user))
-            q("DELETE FROM requests WHERE owner=?", (user,))
-            q("DELETE FROM donors WHERE username=?", (user,))
-            q("DELETE FROM users WHERE username=?", (user,))
+            remove_user(user)
             st.session_state.clear()
             st.rerun()
+
+
+def is_admin(user):
+    try:
+        return user == secret("ADMIN_USERNAME").strip().lower()
+    except KeyError:
+        return False
+
+
+def admin_page(user):
+    st.subheader("Reported users")
+    rows = q("SELECT * FROM reports ORDER BY reported")
+    if not rows:
+        st.info("No reports.")
+    for r in rows:
+        key = f"{r['reporter']}-{r['reported']}"
+        with st.container(border=True):
+            st.text(f"{r['reported']}: {r['reason']} (reported by {r['reporter']})")
+            if st.button("Dismiss", key=f"d{key}"):
+                q("DELETE FROM reports WHERE reporter=? AND reported=?",
+                  (r["reporter"], r["reported"]))
+                st.rerun()
+            sure = st.checkbox("Confirm removal", key=f"s{key}")
+            if r["reported"] != user and st.button("Remove user", key=f"x{key}",
+                                                   disabled=not sure):
+                remove_user(r["reported"])
+                st.rerun()
 
 
 # ---------- App ----------
@@ -418,7 +476,8 @@ else:
         st.session_state.page = st.session_state.pop("go")
     page = st.sidebar.radio("Menu", ["Home", "Donor profile", "Find donors", "Emergency request",
                                      "Track requests", "Messages",
-                                     "Contact requests"], key="page")
+                                     "Contact requests"]
+                           + (["Admin"] if is_admin(user) else []), key="page")
     st.sidebar.caption(f"Signed in as {user}")
     waiting = pending_count(user)
     if waiting:
@@ -430,13 +489,15 @@ else:
         home_page(user)
     elif page == "Donor profile":
         donor_page(user)
-        delete_account(user)
+        account_settings(user)
     elif page == "Find donors":
         search_page()
     elif page == "Emergency request":
         request_page(user)
     elif page == "Track requests":
         track_page(user)
+    elif page == "Admin" and is_admin(user):
+        admin_page(user)
     elif page == "Contact requests":
         contacts_page(user)
     else:
