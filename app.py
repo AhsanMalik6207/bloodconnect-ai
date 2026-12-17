@@ -30,7 +30,7 @@ def secret(name):
 
 
 def q(sql, args=()):
-    con = psycopg2.connect(st.secrets["DATABASE_URL"], cursor_factory=RealDictCursor,
+    con = psycopg2.connect(secret("DATABASE_URL"), cursor_factory=RealDictCursor,
                            connect_timeout=10)
     try:
         with con, con.cursor() as cur:
@@ -285,7 +285,19 @@ def messages_page(user):
 
 # ---------- App ----------
 st.set_page_config(page_title="BloodConnect AI", page_icon="🩸")
-init_db()
+try:
+    init_db()
+except KeyError:
+    st.error("DATABASE_URL is missing. Add it in Streamlit Settings > Secrets.")
+    st.stop()
+except psycopg2.OperationalError:
+    if ".supabase.co:" in secret("DATABASE_URL"):
+        st.error("DATABASE_URL is the direct connection. In Supabase, click Connect and "
+                 "copy the Session pooler string (host ends in .pooler.supabase.com).")
+    else:
+        st.error("Cannot connect to the database. Check the password and pooler string, "
+                 "and that your Supabase project is not paused.")
+    st.stop()
 st.title("🩸 BloodConnect AI")
 st.caption("Find donors faster. Hospitals must test and crossmatch all blood before use.")
 
