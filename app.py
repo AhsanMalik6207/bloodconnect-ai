@@ -128,6 +128,10 @@ def phone_access(user, d, statuses, key):
     status = statuses.get(d["username"])
     if d["username"] == user:
         st.caption("This is your profile.")
+    elif is_admin(user):
+        st.code(d["phone"] or "No phone saved", language=None)
+        if not d["available"]:
+            st.caption("Not available right now.")
     elif not d["available"]:
         st.caption("Not available right now.")
     elif status == "Accepted":
@@ -431,15 +435,6 @@ def is_admin(user):
 
 
 def admin_page(user):
-    st.subheader("All donors")
-    donors = q("SELECT * FROM donors ORDER BY city, name")
-    st.caption(f"{len(donors)} donor(s) registered.")
-    if donors:
-        st.dataframe([{"Username": d["username"], "Name": d["name"], "Blood": d["blood"],
-                       "City": d["city"], "Phone": d["phone"] or "Not saved",
-                       "Last donation": d["last_donation"] or "None recorded",
-                       "Available": "Yes" if d["available"] else "No"} for d in donors],
-                     hide_index=True)
     st.subheader("Reported users")
     rows = q("SELECT * FROM reports ORDER BY reported")
     if not rows:
