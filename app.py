@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from datetime import date, timedelta
 
@@ -35,7 +36,9 @@ def q(sql, args=()):
 def init_db():
     q("CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw BLOB)")
     q("""CREATE TABLE IF NOT EXISTS donors(username TEXT PRIMARY KEY, name TEXT,
-         blood TEXT, city TEXT, last_donation TEXT, available INTEGER)""")
+         blood TEXT, city TEXT, last_donation TEXT, available INTEGER, phone TEXT)""")
+    if "phone" not in [c["name"] for c in q("PRAGMA table_info(donors)")]:
+        q("ALTER TABLE donors ADD COLUMN phone TEXT")  # upgrade an older database
     q("""CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, owner TEXT, patient TEXT,
          blood TEXT, city TEXT, hospital TEXT, units INTEGER, urgency TEXT, note TEXT,
          status TEXT DEFAULT 'Open', created TEXT DEFAULT CURRENT_TIMESTAMP)""")
@@ -69,7 +72,7 @@ def ask_ai(system, user, as_json=False):
 # ---------- Helpers ----------
 def find_donors(blood, city="", exclude=""):
     """Compatible, available, eligible donors. Exact blood group first."""
-    groups = CAN_RECEIVE[blood]
+    groups = CAN_RECEIVE.get(blood, GROUPS)  # "Any" lists all groups
     marks = ",".join("?" * len(groups))
     cutoff = (date.today() - timedelta(days=90)).isoformat()
     rows = q(f"""SELECT * FROM donors WHERE available=1 AND blood IN ({marks})
@@ -115,32 +118,38 @@ def donor_page(user):
         name = st.text_input("Display name", d.get("name", ""))
         blood = st.selectbox("Blood group", GROUPS, GROUPS.index(d.get("blood", "O+")))
         city = st.text_input("City", d.get("city", ""))
+        phone = st.text_input("Phone number", d.get("phone") or "",
+                              placeholder="03001234567")
         donated = st.checkbox("I have donated before", bool(d.get("last_donation")))
         last = st.date_input("Last donation date (if any)", max_value=date.today(),
                              value=date.fromisoformat(d["last_donation"])
                              if d.get("last_donation") else date.today())
         available = st.checkbox("I am available to donate", bool(d.get("available", 1)))
-        consent = st.checkbox("I am 18+ and agree to show my name, blood group and city")
+        consent = st.checkbox("I am 18+ and agree to show my name, phone, blood group and city to signed-in users")
         if st.form_submit_button("Save profile"):
-            if not (name.strip() and city.strip() and consent):
+            phone = re.sub(r"[\s()-]", "", phone)
+            if not re.fullmatch(r"\+?[0-9]{10,15}", phone):
+                st.error("Enter a valid phone number with 10 to 15 digits.")
+            elif not (name.strip() and city.strip() and consent):
                 st.error("Enter your name and city, and tick the consent box.")
             else:
-                q("INSERT OR REPLACE INTO donors VALUES(?,?,?,?,?,?)",
+                q("INSERT OR REPLACE INTO donors VALUES(?,?,?,?,?,?,?)",
                   (user, name.strip(), blood, city.strip(),
-                   last.isoformat() if donated else None, int(available)))
+                   last.isoformat() if donated else None, int(available), phone))
                 st.success("Profile saved.")
 
 
 def search_page():
     st.subheader("Find donors")
     c1, c2 = st.columns(2)
-    blood = c1.selectbox("Patient's blood group", GROUPS, index=1)
+    blood = c1.selectbox("Patient's blood group", ["Any", *GROUPS])
     city = c2.text_input("City (leave empty for all)")
     donors = find_donors(blood, city)
-    st.caption(f"{len(donors)} compatible donor(s). To message one, submit a request.")
+    st.caption(f"{len(donors)} available donor(s).")
     for d in donors:
         with st.container(border=True):
             st.text(f"{d['name']}  |  {d['blood']}  |  {d['city']}")
+            st.code(d["phone"] or "No phone saved", language=None)
 
 
 def request_page(user):
@@ -207,6 +216,7 @@ def track_page(user):
                 st.button(f"Message {d['name']} ({d['blood']}, {d['city']})",
                           key=f"m{r['id']}-{d['username']}",
                           on_click=open_chat, args=(r["id"], d["username"]))
+                st.code(d["phone"] or "No phone saved", language=None)
             if st.button("Write an AI appeal to share", key=f"a{r['id']}"):
                 text = ask_ai("Write a short, calm blood donation appeal in under 70 words. "
                               "Use only the facts given. Invent nothing.",
