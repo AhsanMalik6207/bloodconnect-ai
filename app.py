@@ -100,11 +100,6 @@ def find_donors(blood, city="", exclude=""):
     return sorted(rows, key=lambda r: (r["blood"] != blood, r["last_donation"] or ""))
 
 
-def open_chat(request_id, donor):
-    st.session_state.chat = (request_id, donor)
-    st.session_state.go = "Messages"
-
-
 def contact_statuses(user):
     rows = q("SELECT donor, status FROM contacts WHERE requester=?", (user,))
     return {r["donor"]: r["status"] for r in rows}
@@ -310,9 +305,7 @@ def track_page(user):
             donors = find_donors(r["blood"], r["city"], exclude=user)
             st.write(f"**Smart matches: {len(donors)}**")
             for d in donors[:10]:
-                st.button(f"Message {d['name']} ({d['blood']}, {d['city']})",
-                          key=f"m{r['id']}-{d['username']}",
-                          on_click=open_chat, args=(r["id"], d["username"]))
+                st.text(f"{d['name']} ({d['blood']}, {d['city']})")
                 phone_access(user, d, contact_statuses(user), f"c{r['id']}-{d['username']}")
             if st.button("Write an AI appeal to share", key=f"a{r['id']}"):
                 text = ask_ai("Write a short, calm blood donation appeal in under 70 words. "
@@ -333,40 +326,11 @@ def track_page(user):
             with st.container(border=True):
                 st.text(f"{r['urgency']}: {r['blood']}, {r['units']} unit(s)\n"
                         f"{r['hospital']}, {r['city']}\n{r['note']}")
-                st.button("I can help", key=f"h{r['id']}",
-                          on_click=open_chat, args=(r["id"], user))
-
-
-@st.fragment(run_every="5s")
-def chat_box(user, request_id, donor):
-    for m in q("SELECT * FROM messages WHERE request_id=? AND donor=? ORDER BY id",
-               (request_id, donor)):
-        with st.chat_message("user" if m["sender"] == user else "assistant"):
-            st.text(f"{m['sender']}: {m['body']}")
-    body = st.chat_input("Type a message", max_chars=500)
-    if body:
-        q("INSERT INTO messages(request_id,donor,sender,body) VALUES(?,?,?,?)",
-          (request_id, donor, user, body))
-        st.rerun(scope="fragment")
-
-
-def messages_page(user):
-    st.subheader("Messages")
-    threads = [(t["request_id"], t["donor"]) for t in q(
-        """SELECT DISTINCT m.request_id, m.donor FROM messages m
-           JOIN requests r ON r.id=m.request_id WHERE m.donor=? OR r.owner=?""", (user, user))]
-    current = st.session_state.get("chat")
-    if current and current not in threads:
-        threads.insert(0, current)
-    if not threads:
-        st.info("No conversations yet. Start one from 'Track requests'.")
-        return
-    pick = st.selectbox("Conversation", threads,
-                        threads.index(current) if current in threads else 0,
-                        format_func=lambda t: f"Request #{t[0]} with donor {t[1]}")
-    st.session_state.chat = pick
-    st.caption("Meet only at the hospital or blood bank. Never pay or ask money for blood.")
-    chat_box(user, *pick)
+                if st.button("I can help: share my number", key=f"h{r['id']}"):
+                    q("""INSERT INTO contacts VALUES(?,?,'Accepted')
+                         ON CONFLICT(requester, donor) DO UPDATE SET status='Accepted'""",
+                      (r["owner"], user))
+                    st.success("The requester can now see your number.")
 
 
 def pending_count(user):
@@ -434,26 +398,6 @@ def is_admin(user):
         return False
 
 
-def admin_page(user):
-    st.subheader("Reported users")
-    rows = q("SELECT * FROM reports ORDER BY reported")
-    if not rows:
-        st.info("No reports.")
-    for r in rows:
-        key = f"{r['reporter']}-{r['reported']}"
-        with st.container(border=True):
-            st.text(f"{r['reported']}: {r['reason']} (reported by {r['reporter']})")
-            if st.button("Dismiss", key=f"d{key}"):
-                q("DELETE FROM reports WHERE reporter=? AND reported=?",
-                  (r["reporter"], r["reported"]))
-                st.rerun()
-            sure = st.checkbox("Confirm removal", key=f"s{key}")
-            if r["reported"] != user and st.button("Remove user", key=f"x{key}",
-                                                   disabled=not sure):
-                remove_user(r["reported"])
-                st.rerun()
-
-
 # ---------- App ----------
 st.set_page_config(page_title="BloodConnect AI", page_icon="🩸")
 try:
@@ -479,9 +423,8 @@ else:
     if "go" in st.session_state:
         st.session_state.page = st.session_state.pop("go")
     page = st.sidebar.radio("Menu", ["Home", "Donor profile", "Find donors", "Emergency request",
-                                     "Track requests", "Messages",
-                                     "Contact requests"]
-                           + (["Admin"] if is_admin(user) else []), key="page")
+                                     "Track requests",
+                                     "Contact requests"], key="page")
     st.sidebar.caption(f"Signed in as {user}")
     waiting = pending_count(user)
     if waiting:
@@ -500,9 +443,5 @@ else:
         request_page(user)
     elif page == "Track requests":
         track_page(user)
-    elif page == "Admin" and is_admin(user):
-        admin_page(user)
-    elif page == "Contact requests":
-        contacts_page(user)
     else:
-        messages_page(user)
+        contacts_page(user)
