@@ -154,13 +154,29 @@ def search_page():
     st.subheader("Find donors")
     c1, c2 = st.columns(2)
     blood = c1.selectbox("Patient's blood group", ["Any", *GROUPS])
-    city = c2.text_input("City (leave empty for all)")
-    donors = find_donors(blood, city)
-    st.caption(f"{len(donors)} available donor(s).")
-    for d in donors:
-        with st.container(border=True):
-            st.text(f"{d['name']}  |  {d['blood']}  |  {d['city']}")
-            st.code(d["phone"] or "No phone saved", language=None)
+    city = c2.text_input("City (leave empty for all)").strip().lower()
+    groups = CAN_RECEIVE.get(blood, GROUPS)
+    cutoff = (date.today() - timedelta(days=90)).isoformat()
+
+    table = []
+    for d in q("SELECT * FROM donors ORDER BY city, name"):
+        if d["blood"] not in groups or city not in d["city"].lower():
+            continue
+        if not d["available"]:
+            status = "Not available"
+        elif d["last_donation"] and d["last_donation"] > cutoff:
+            status = "Donated recently"
+        else:
+            status = "Available"
+        phone = (d["phone"] or "Not saved") if d["available"] else "Hidden"
+        table.append({"Name": d["name"], "Blood": d["blood"], "City": d["city"],
+                      "Phone": phone, "Status": status})
+
+    st.caption(f"{len(table)} donor(s) found.")
+    if table:
+        st.dataframe(table, hide_index=True)
+    else:
+        st.info("No donors match. Choose 'Any' and clear the city to see everyone.")
 
 
 def request_page(user):
