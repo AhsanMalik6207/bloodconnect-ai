@@ -30,7 +30,7 @@ def secret(name):
 
 
 def q(sql, args=()):
-    con = psycopg2.connect(st.secret["postgresql://postgres:xQp0GqNAqJq9aPqm@db.zgofxjllyzlxkuvvqunc.supabase.co:5432/postgres"], cursor_factory=RealDictCursor,
+    con = psycopg2.connect(st.secrets["DATABASE_URL"], cursor_factory=RealDictCursor,
                            connect_timeout=10)
     try:
         with con, con.cursor() as cur:
