@@ -22,7 +22,9 @@ CITIES = sorted("""Abbottabad,Attock,Bahawalpur,Chiniot,Dera Ghazi Khan,Dera Ism
 Faisalabad,Gilgit,Gujranwala,Gujrat,Gwadar,Hafizabad,Hyderabad,Islamabad,Jhang,Jhelum,Karachi,
 Kasur,Lahore,Larkana,Mandi Bahauddin,Mardan,Mirpur,Multan,Muzaffarabad,Nawabshah,Okara,Peshawar,
 Quetta,Rahim Yar Khan,Rawalpindi,Sahiwal,Sargodha,Sheikhupura,Sialkot,Sukkur,
-Swat,Wazirabad""".replace("\n", "").split(","))
+Swat,Wazirabad,
+Balakot,Bannu,Battagram,Charsadda,Chitral,Haripur,Havelian,Kohat,Mansehra,Mingora,
+Nowshera,Saidu Sharif,Swabi,Timergara""".replace("\n", "").split(","))
 URGENCY = ["Critical", "Urgent", "Planned"]
 STATUS = ["Open", "Donor found", "Fulfilled", "Cancelled"]
 
