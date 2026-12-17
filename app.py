@@ -203,7 +203,7 @@ def donor_page(user):
                              value=date.fromisoformat(d["last_donation"])
                              if d.get("last_donation") else date.today())
         available = st.checkbox("I am available to donate", bool(d.get("available", 1)))
-        consent = st.checkbox("I am 18+ and agree to show my name, blood group and city, and my phone to people I accept")
+        consent = st.checkbox("I am 18+ and agree to show my name, blood group and city, and my phone to the admin and people I accept")
         if st.form_submit_button("Save profile"):
             phone = re.sub(r"[\s()-]", "", phone)
             if not re.fullmatch(r"\+?[0-9]{10,15}", phone):
@@ -431,6 +431,15 @@ def is_admin(user):
 
 
 def admin_page(user):
+    st.subheader("All donors")
+    donors = q("SELECT * FROM donors ORDER BY city, name")
+    st.caption(f"{len(donors)} donor(s) registered.")
+    if donors:
+        st.dataframe([{"Username": d["username"], "Name": d["name"], "Blood": d["blood"],
+                       "City": d["city"], "Phone": d["phone"] or "Not saved",
+                       "Last donation": d["last_donation"] or "None recorded",
+                       "Available": "Yes" if d["available"] else "No"} for d in donors],
+                     hide_index=True)
     st.subheader("Reported users")
     rows = q("SELECT * FROM reports ORDER BY reported")
     if not rows:
