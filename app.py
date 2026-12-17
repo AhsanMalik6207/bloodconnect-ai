@@ -1,0 +1,292 @@
+"""BloodConnect AI: connect blood donors with patients (Streamlit + SQLite + Groq)."""
+import hashlib
+import json
+import os
+import sqlite3
+from datetime import date, timedelta
+
+import streamlit as st
+from groq import Groq
+
+DB = "bloodconnect.db"
+MODEL = "openai/gpt-oss-120b"  # open-weight model; "openai/gpt-oss-20b" is faster and cheaper
+GROUPS = ["O-", "O+", "A-", "A+", "B-", "B+", "AB-", "AB+"]
+CAN_RECEIVE = {  # red cell compatibility: patient group -> donor groups
+    "O-": ["O-"], "O+": ["O+", "O-"], "A-": ["A-", "O-"], "A+": ["A+", "A-", "O+", "O-"],
+    "B-": ["B-", "O-"], "B+": ["B+", "B-", "O+", "O-"], "AB-": ["AB-", "A-", "B-", "O-"],
+    "AB+": GROUPS,
+}
+URGENCY = ["Critical", "Urgent", "Planned"]
+STATUS = ["Open", "Donor found", "Fulfilled", "Cancelled"]
+
+
+# ---------- Database ----------
+def q(sql, args=()):
+    con = sqlite3.connect(DB, timeout=10)
+    con.row_factory = sqlite3.Row
+    try:
+        with con:
+            cur = con.execute(sql, args)
+            return cur.fetchall() if cur.description else cur.lastrowid
+    finally:
+        con.close()
+
+
+def init_db():
+    q("CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw BLOB)")
+    q("""CREATE TABLE IF NOT EXISTS donors(username TEXT PRIMARY KEY, name TEXT,
+         blood TEXT, city TEXT, last_donation TEXT, available INTEGER)""")
+    q("""CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, owner TEXT, patient TEXT,
+         blood TEXT, city TEXT, hospital TEXT, units INTEGER, urgency TEXT, note TEXT,
+         status TEXT DEFAULT 'Open', created TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    q("""CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, request_id INTEGER,
+         donor TEXT, sender TEXT, body TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP)""")
+
+
+def hash_pw(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
+
+
+# ---------- AI ----------
+def ask_ai(system, user, as_json=False):
+    try:
+        try:
+            key = st.secrets["GROQ_API_KEY"]
+        except Exception:
+            key = os.environ["GROQ_API_KEY"]
+        extra = {"response_format": {"type": "json_object"}} if as_json else {}
+        res = Groq(api_key=key, timeout=30).chat.completions.create(
+            model=MODEL, temperature=0.2, reasoning_effort="low",
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}], **extra)
+        text = res.choices[0].message.content
+        return json.loads(text) if as_json else text
+    except Exception as e:
+        st.warning(f"AI is unavailable ({type(e).__name__}). You can continue manually.")
+        return None
+
+
+# ---------- Helpers ----------
+def find_donors(blood, city="", exclude=""):
+    """Compatible, available, eligible donors. Exact blood group first."""
+    groups = CAN_RECEIVE[blood]
+    marks = ",".join("?" * len(groups))
+    cutoff = (date.today() - timedelta(days=90)).isoformat()
+    rows = q(f"""SELECT * FROM donors WHERE available=1 AND blood IN ({marks})
+                 AND username != ? AND (last_donation IS NULL OR last_donation <= ?)""",
+             (*groups, exclude, cutoff))
+    city = city.strip().lower()
+    rows = [r for r in rows if city in r["city"].lower()]
+    return sorted(rows, key=lambda r: (r["blood"] != blood, r["last_donation"] or ""))
+
+
+def open_chat(request_id, donor):
+    st.session_state.chat = (request_id, donor)
+    st.session_state.go = "Messages"
+
+
+# ---------- Pages ----------
+def account_page():
+    st.subheader("Sign in or create an account")
+    with st.form("auth"):
+        u = st.text_input("Username").strip().lower()
+        p = st.text_input("Password (at least 8 characters)", type="password")
+        mode = st.radio("Action", ["Sign in", "Create account"], horizontal=True)
+        if st.form_submit_button("Continue"):
+            row = q("SELECT * FROM users WHERE username=?", (u,))
+            if mode == "Create account":
+                if row or not u or len(p) < 8:
+                    st.error("Choose an unused username and a password of 8+ characters.")
+                    return
+                salt = os.urandom(16)
+                q("INSERT INTO users VALUES(?,?,?)", (u, salt, hash_pw(p, salt)))
+            elif not row or hash_pw(p, row[0]["salt"]) != row[0]["pw"]:
+                st.error("Wrong username or password.")
+                return
+            st.session_state.user = u
+            st.rerun()
+
+
+def donor_page(user):
+    st.subheader("My donor profile")
+    rows = q("SELECT * FROM donors WHERE username=?", (user,))
+    d = dict(rows[0]) if rows else {}
+    with st.form("donor"):
+        name = st.text_input("Display name", d.get("name", ""))
+        blood = st.selectbox("Blood group", GROUPS, GROUPS.index(d.get("blood", "O+")))
+        city = st.text_input("City", d.get("city", ""))
+        donated = st.checkbox("I have donated before", bool(d.get("last_donation")))
+        last = st.date_input("Last donation date (if any)", max_value=date.today(),
+                             value=date.fromisoformat(d["last_donation"])
+                             if d.get("last_donation") else date.today())
+        available = st.checkbox("I am available to donate", bool(d.get("available", 1)))
+        consent = st.checkbox("I am 18+ and agree to show my name, blood group and city")
+        if st.form_submit_button("Save profile"):
+            if not (name.strip() and city.strip() and consent):
+                st.error("Enter your name and city, and tick the consent box.")
+            else:
+                q("INSERT OR REPLACE INTO donors VALUES(?,?,?,?,?,?)",
+                  (user, name.strip(), blood, city.strip(),
+                   last.isoformat() if donated else None, int(available)))
+                st.success("Profile saved.")
+
+
+def search_page():
+    st.subheader("Find donors")
+    c1, c2 = st.columns(2)
+    blood = c1.selectbox("Patient's blood group", GROUPS, index=1)
+    city = c2.text_input("City (leave empty for all)")
+    donors = find_donors(blood, city)
+    st.caption(f"{len(donors)} compatible donor(s). To message one, submit a request.")
+    for d in donors:
+        with st.container(border=True):
+            st.text(f"{d['name']}  |  {d['blood']}  |  {d['city']}")
+
+
+def request_page(user):
+    st.subheader("Emergency blood request")
+    s = st.session_state
+    for k, v in {"patient": "", "blood": "O+", "city": "", "hospital": "",
+                 "units": 1, "urgency": "Urgent", "note": ""}.items():
+        s.setdefault(k, v)
+
+    story = st.text_area("Describe the emergency in your own words (English or Urdu)",
+                         placeholder="My father needs 2 bags of B+ at Civil Hospital, urgent")
+    st.caption("This text is sent to Groq's AI service. Leave out ID numbers and phone numbers.")
+    if st.button("Fill the form with AI") and story.strip():
+        data = ask_ai(
+            "Extract a blood request as JSON with keys patient, blood (one of "
+            f"{GROUPS}), city, hospital, units (integer), urgency (one of {URGENCY}), "
+            "note (short, clear English summary). Use null for anything not stated. "
+            "Never guess the blood group.", story, as_json=True)
+        if data:
+            for k in ("patient", "city", "hospital", "note"):
+                s[k] = str(data.get(k) or "")
+            if data.get("blood") in GROUPS:
+                s.blood = data["blood"]
+            else:
+                st.warning("No blood group found. Select it yourself.")
+            if data.get("urgency") in URGENCY:
+                s.urgency = data["urgency"]
+            if str(data.get("units")).isdigit():
+                s.units = min(max(int(data["units"]), 1), 10)
+
+    with st.form("request"):
+        st.text_input("Patient name or initials", key="patient")
+        st.selectbox("Blood group needed (confirm with the hospital)", GROUPS, key="blood")
+        st.text_input("City", key="city")
+        st.text_input("Hospital", key="hospital")
+        st.number_input("Units", 1, 10, key="units")
+        st.selectbox("Urgency", URGENCY, key="urgency")
+        st.text_area("Details for donors", key="note")
+        if st.form_submit_button("Submit request", type="primary"):
+            if not (s.patient.strip() and s.city.strip() and s.hospital.strip()):
+                st.error("Patient, city and hospital are required.")
+            else:
+                q("""INSERT INTO requests(owner,patient,blood,city,hospital,units,urgency,note)
+                     VALUES(?,?,?,?,?,?,?,?)""",
+                  (user, s.patient, s.blood, s.city.strip(), s.hospital, s.units,
+                   s.urgency, s.note))
+                st.success("Request submitted. Open 'Track requests' to see matching donors.")
+
+
+def track_page(user):
+    st.subheader("Track requests")
+    mine = q("SELECT * FROM requests WHERE owner=? ORDER BY id DESC", (user,))
+    if not mine:
+        st.info("You have no requests yet.")
+    for r in mine:
+        with st.expander(f"#{r['id']}  {r['blood']} at {r['hospital']} ({r['status']})"):
+            new = st.selectbox("Status", STATUS, STATUS.index(r["status"]), key=f"s{r['id']}")
+            if new != r["status"]:
+                q("UPDATE requests SET status=? WHERE id=?", (new, r["id"]))
+                st.rerun()
+            donors = find_donors(r["blood"], r["city"], exclude=user)
+            st.write(f"**Smart matches: {len(donors)}**")
+            for d in donors[:10]:
+                st.button(f"Message {d['name']} ({d['blood']}, {d['city']})",
+                          key=f"m{r['id']}-{d['username']}",
+                          on_click=open_chat, args=(r["id"], d["username"]))
+            if st.button("Write an AI appeal to share", key=f"a{r['id']}"):
+                text = ask_ai("Write a short, calm blood donation appeal in under 70 words. "
+                              "Use only the facts given. Invent nothing.",
+                              f"{r['blood']}, {r['units']} unit(s), {r['hospital']}, "
+                              f"{r['city']}, urgency: {r['urgency']}")
+                if text:
+                    st.code(text, language=None, wrap_lines=True)
+
+    st.subheader("Requests you can help with")
+    me = q("SELECT * FROM donors WHERE username=? AND available=1", (user,))
+    if not me:
+        st.caption("Save an available donor profile to see matching requests.")
+        return
+    for r in q("""SELECT * FROM requests WHERE status='Open' AND owner!=?
+                  AND lower(city)=lower(?) ORDER BY id DESC""", (user, me[0]["city"])):
+        if me[0]["blood"] in CAN_RECEIVE[r["blood"]]:
+            with st.container(border=True):
+                st.text(f"{r['urgency']}: {r['blood']}, {r['units']} unit(s)\n"
+                        f"{r['hospital']}, {r['city']}\n{r['note']}")
+                st.button("I can help", key=f"h{r['id']}",
+                          on_click=open_chat, args=(r["id"], user))
+
+
+@st.fragment(run_every="5s")
+def chat_box(user, request_id, donor):
+    for m in q("SELECT * FROM messages WHERE request_id=? AND donor=? ORDER BY id",
+               (request_id, donor)):
+        with st.chat_message("user" if m["sender"] == user else "assistant"):
+            st.text(f"{m['sender']}: {m['body']}")
+    body = st.chat_input("Type a message", max_chars=500)
+    if body:
+        q("INSERT INTO messages(request_id,donor,sender,body) VALUES(?,?,?,?)",
+          (request_id, donor, user, body))
+        st.rerun(scope="fragment")
+
+
+def messages_page(user):
+    st.subheader("Messages")
+    threads = [(t["request_id"], t["donor"]) for t in q(
+        """SELECT DISTINCT m.request_id, m.donor FROM messages m
+           JOIN requests r ON r.id=m.request_id WHERE m.donor=? OR r.owner=?""", (user, user))]
+    current = st.session_state.get("chat")
+    if current and current not in threads:
+        threads.insert(0, current)
+    if not threads:
+        st.info("No conversations yet. Start one from 'Track requests'.")
+        return
+    pick = st.selectbox("Conversation", threads,
+                        threads.index(current) if current in threads else 0,
+                        format_func=lambda t: f"Request #{t[0]} with donor {t[1]}")
+    st.session_state.chat = pick
+    st.caption("Meet only at the hospital or blood bank. Never pay or ask money for blood.")
+    chat_box(user, *pick)
+
+
+# ---------- App ----------
+st.set_page_config(page_title="BloodConnect AI", page_icon="🩸")
+init_db()
+st.title("🩸 BloodConnect AI")
+st.caption("Find donors faster. Hospitals must test and crossmatch all blood before use.")
+
+user = st.session_state.get("user")
+if not user:
+    account_page()
+else:
+    if "go" in st.session_state:
+        st.session_state.page = st.session_state.pop("go")
+    page = st.sidebar.radio("Menu", ["Donor profile", "Find donors", "Emergency request",
+                                     "Track requests", "Messages"], key="page")
+    st.sidebar.caption(f"Signed in as {user}")
+    if st.sidebar.button("Sign out"):
+        st.session_state.clear()
+        st.rerun()
+    if page == "Donor profile":
+        donor_page(user)
+    elif page == "Find donors":
+        search_page()
+    elif page == "Emergency request":
+        request_page(user)
+    elif page == "Track requests":
+        track_page(user)
+    else:
+        messages_page(user)
