@@ -121,6 +121,9 @@ def phone_access(user, d, statuses, key):
         st.caption("Not available right now.")
     elif status == "Accepted":
         st.code(d["phone"] or "No phone saved", language=None)
+        if d["phone"]:
+            number = re.sub(r"^0", "92", d["phone"].lstrip("+"))  # 03.. -> 923..
+            st.link_button("Chat on WhatsApp", f"https://wa.me/{number}")
     elif status:
         st.caption(f"Contact request: {status.lower()}")
     else:
@@ -348,6 +351,47 @@ def messages_page(user):
     chat_box(user, *pick)
 
 
+def pending_count(user):
+    return q("SELECT COUNT(*) AS n FROM contacts WHERE donor=? AND status='Pending'",
+             (user,))[0]["n"]
+
+
+def go(page):
+    st.session_state.go = page
+
+
+def home_page(user):
+    st.subheader("Every donation can save a life")
+    n = q("""SELECT (SELECT COUNT(*) FROM donors WHERE available=1) AS donors,
+             (SELECT COUNT(*) FROM requests WHERE status='Open') AS open,
+             (SELECT COUNT(*) FROM requests WHERE status='Fulfilled') AS done""")[0]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Available donors", n["donors"])
+    c2.metric("Open requests", n["open"])
+    c3.metric("Fulfilled requests", n["done"])
+    b1, b2 = st.columns(2)
+    b1.button("I need blood", type="primary", on_click=go, args=("Emergency request",))
+    b2.button("I want to donate", on_click=go, args=("Donor profile",))
+    waiting = pending_count(user)
+    if waiting:
+        st.warning(f"{waiting} contact request(s) are waiting for your reply.")
+        st.button("Review them", on_click=go, args=("Contact requests",))
+
+
+def delete_account(user):
+    with st.expander("Delete my account"):
+        sure = st.checkbox("I understand this permanently removes my data")
+        if st.button("Delete account", disabled=not sure):
+            q("""DELETE FROM messages WHERE donor=? OR sender=? OR request_id IN
+                 (SELECT id FROM requests WHERE owner=?)""", (user, user, user))
+            q("DELETE FROM contacts WHERE requester=? OR donor=?", (user, user))
+            q("DELETE FROM requests WHERE owner=?", (user,))
+            q("DELETE FROM donors WHERE username=?", (user,))
+            q("DELETE FROM users WHERE username=?", (user,))
+            st.session_state.clear()
+            st.rerun()
+
+
 # ---------- App ----------
 st.set_page_config(page_title="BloodConnect AI", page_icon="🩸")
 try:
@@ -372,15 +416,21 @@ if not user:
 else:
     if "go" in st.session_state:
         st.session_state.page = st.session_state.pop("go")
-    page = st.sidebar.radio("Menu", ["Donor profile", "Find donors", "Emergency request",
+    page = st.sidebar.radio("Menu", ["Home", "Donor profile", "Find donors", "Emergency request",
                                      "Track requests", "Messages",
                                      "Contact requests"], key="page")
     st.sidebar.caption(f"Signed in as {user}")
+    waiting = pending_count(user)
+    if waiting:
+        st.sidebar.info(f"New contact requests: {waiting}")
     if st.sidebar.button("Sign out"):
         st.session_state.clear()
         st.rerun()
-    if page == "Donor profile":
+    if page == "Home":
+        home_page(user)
+    elif page == "Donor profile":
         donor_page(user)
+        delete_account(user)
     elif page == "Find donors":
         search_page()
     elif page == "Emergency request":
