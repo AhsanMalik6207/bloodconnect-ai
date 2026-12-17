@@ -153,8 +153,11 @@ def donor_page(user):
 def search_page():
     st.subheader("Find donors")
     c1, c2 = st.columns(2)
-    blood = c1.selectbox("Patient's blood group", ["Any", *GROUPS])
+    blood = c1.selectbox("Patient's blood group", [*GROUPS, "Any"], index=None,
+                         placeholder="Select a blood group")
     city = c2.text_input("City (leave empty for all)").strip().lower()
+    if not blood:
+        return  # show nothing until a blood group is selected
     groups = CAN_RECEIVE.get(blood, GROUPS)
     cutoff = (date.today() - timedelta(days=90)).isoformat()
 
@@ -176,7 +179,7 @@ def search_page():
     if table:
         st.dataframe(table, hide_index=True)
     else:
-        st.info("No donors match. Choose 'Any' and clear the city to see everyone.")
+        st.info("No donors match. Try another city or leave it empty.")
 
 
 def request_page(user):
