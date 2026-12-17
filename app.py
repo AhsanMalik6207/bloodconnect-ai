@@ -17,6 +17,11 @@ CAN_RECEIVE = {  # red cell compatibility: patient group -> donor groups
     "B-": ["B-", "O-"], "B+": ["B+", "B-", "O+", "O-"], "AB-": ["AB-", "A-", "B-", "O-"],
     "AB+": GROUPS,
 }
+CITIES = sorted("""Abbottabad,Attock,Bahawalpur,Chiniot,Dera Ghazi Khan,Dera Ismail Khan,
+Faisalabad,Gilgit,Gujranwala,Gujrat,Gwadar,Hafizabad,Hyderabad,Islamabad,Jhang,Jhelum,Karachi,
+Kasur,Lahore,Larkana,Mandi Bahauddin,Mardan,Mirpur,Multan,Muzaffarabad,Nawabshah,Okara,Peshawar,
+Quetta,Rahim Yar Khan,Rawalpindi,Sahiwal,Sargodha,Sheikhupura,Sialkot,Sukkur,
+Swat,Wazirabad""".replace("\n", "").split(","))
 URGENCY = ["Critical", "Urgent", "Planned"]
 STATUS = ["Open", "Donor found", "Fulfilled", "Cancelled"]
 
@@ -52,8 +57,10 @@ def init_db():
          donor TEXT, sender TEXT, body TEXT, created TIMESTAMPTZ DEFAULT now())""")
 
 
+    q("""CREATE TABLE IF NOT EXISTS contacts(requester TEXT, donor TEXT,
+         status TEXT DEFAULT 'Pending', PRIMARY KEY(requester, donor))""")
     # Block Supabase's public Data API; the app's own database login still works
-    for table in ("users", "donors", "requests", "messages"):
+    for table in ("users", "donors", "requests", "messages", "contacts"):
         q(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
 
@@ -96,6 +103,50 @@ def open_chat(request_id, donor):
     st.session_state.go = "Messages"
 
 
+def contact_statuses(user):
+    rows = q("SELECT donor, status FROM contacts WHERE requester=?", (user,))
+    return {r["donor"]: r["status"] for r in rows}
+
+
+def ask_contact(user, donor):
+    q("INSERT INTO contacts(requester,donor) VALUES(?,?) ON CONFLICT DO NOTHING", (user, donor))
+
+
+def phone_access(user, d, statuses, key):
+    """Show the number only if this donor accepted this user."""
+    status = statuses.get(d["username"])
+    if d["username"] == user:
+        st.caption("This is your profile.")
+    elif not d["available"]:
+        st.caption("Not available right now.")
+    elif status == "Accepted":
+        st.code(d["phone"] or "No phone saved", language=None)
+    elif status:
+        st.caption(f"Contact request: {status.lower()}")
+    else:
+        st.button("Request phone number", key=key, on_click=ask_contact,
+                  args=(user, d["username"]))
+
+
+def set_contact(requester, donor, status):
+    q("UPDATE contacts SET status=? WHERE requester=? AND donor=?", (status, requester, donor))
+
+
+def contacts_page(user):
+    st.subheader("People asking for your number")
+    rows = q("SELECT * FROM contacts WHERE donor=? ORDER BY status DESC", (user,))
+    if not rows:
+        st.info("No contact requests yet.")
+    for r in rows:
+        with st.container(border=True):
+            st.text(f"{r['requester']}  |  {r['status']}")
+            c1, c2 = st.columns(2)
+            c1.button("Accept", key=f"y{r['requester']}", on_click=set_contact,
+                      args=(r["requester"], user, "Accepted"))
+            c2.button("Decline or stop sharing", key=f"n{r['requester']}", on_click=set_contact,
+                      args=(r["requester"], user, "Declined"))
+
+
 # ---------- Pages ----------
 def account_page():
     st.subheader("Sign in or create an account")
@@ -125,7 +176,9 @@ def donor_page(user):
     with st.form("donor"):
         name = st.text_input("Display name", d.get("name", ""))
         blood = st.selectbox("Blood group", GROUPS, GROUPS.index(d.get("blood", "O+")))
-        city = st.text_input("City", d.get("city", ""))
+        saved = d.get("city", "").lower()
+        city = st.selectbox("City", CITIES, placeholder="Select your city", index=next(
+            (i for i, c in enumerate(CITIES) if c.lower() == saved), None))
         phone = st.text_input("Phone number", d.get("phone") or "",
                               placeholder="03001234567")
         donated = st.checkbox("I have donated before", bool(d.get("last_donation")))
@@ -133,19 +186,19 @@ def donor_page(user):
                              value=date.fromisoformat(d["last_donation"])
                              if d.get("last_donation") else date.today())
         available = st.checkbox("I am available to donate", bool(d.get("available", 1)))
-        consent = st.checkbox("I am 18+ and agree to show my name, phone, blood group and city to signed-in users")
+        consent = st.checkbox("I am 18+ and agree to show my name, blood group and city, and my phone to people I accept")
         if st.form_submit_button("Save profile"):
             phone = re.sub(r"[\s()-]", "", phone)
             if not re.fullmatch(r"\+?[0-9]{10,15}", phone):
                 st.error("Enter a valid phone number with 10 to 15 digits.")
-            elif not (name.strip() and city.strip() and consent):
+            elif not (name.strip() and city and consent):
                 st.error("Enter your name and city, and tick the consent box.")
             else:
                 q("""INSERT INTO donors VALUES(?,?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
                      name=EXCLUDED.name, blood=EXCLUDED.blood, city=EXCLUDED.city,
                      last_donation=EXCLUDED.last_donation, available=EXCLUDED.available,
                      phone=EXCLUDED.phone""",
-                  (user, name.strip(), blood, city.strip(),
+                  (user, name.strip(), blood, city,
                    last.isoformat() if donated else None, int(available), phone))
                 st.success("Profile saved.")
 
@@ -155,36 +208,28 @@ def search_page():
     c1, c2 = st.columns(2)
     blood = c1.selectbox("Donor blood group", [*GROUPS, "Any"], index=None,
                          placeholder="Select a blood group")
-    city = c2.text_input("City (leave empty for all)").strip().lower()
+    city = c2.selectbox("City", CITIES, index=None, placeholder="All cities")
     if not blood:
         return  # show nothing until a blood group is selected
+    user = st.session_state.user
+    statuses = contact_statuses(user)
+    donors = [d for d in q("SELECT * FROM donors ORDER BY city, name")
+              if blood in ("Any", d["blood"])
+              and (not city or d["city"].lower() == city.lower())]
+    st.caption(f"{len(donors)} donor(s) found.")
     cutoff = (date.today() - timedelta(days=90)).isoformat()
-
-    table = []
-    for d in q("SELECT * FROM donors ORDER BY city, name"):
-        if blood not in ("Any", d["blood"]) or city not in d["city"].lower():
-            continue
-        if not d["available"]:
-            status = "Not available"
-        elif d["last_donation"] and d["last_donation"] > cutoff:
-            status = "Donated recently"
-        else:
-            status = "Available"
-        phone = (d["phone"] or "Not saved") if d["available"] else "Hidden"
-        table.append({"Name": d["name"], "Blood": d["blood"], "City": d["city"],
-                      "Phone": phone, "Status": status})
-
-    st.caption(f"{len(table)} donor(s) found.")
-    if table:
-        st.dataframe(table, hide_index=True)
-    else:
-        st.info("No donors match. Try another city or leave it empty.")
+    for d in donors:
+        with st.container(border=True):
+            recent = d["last_donation"] and d["last_donation"] > cutoff
+            st.text(f"{d['name']}  |  {d['blood']}  |  {d['city']}"
+                    + ("  |  Donated recently" if recent else ""))
+            phone_access(user, d, statuses, f"f{d['username']}")
 
 
 def request_page(user):
     st.subheader("Emergency blood request")
     s = st.session_state
-    for k, v in {"patient": "", "blood": "O+", "city": "", "hospital": "",
+    for k, v in {"patient": "", "blood": "O+", "city": None, "hospital": "",
                  "units": 1, "urgency": "Urgent", "note": ""}.items():
         s.setdefault(k, v)
 
@@ -198,8 +243,10 @@ def request_page(user):
             "note (short, clear English summary). Use null for anything not stated. "
             "Never guess the blood group.", story, as_json=True)
         if data:
-            for k in ("patient", "city", "hospital", "note"):
+            for k in ("patient", "hospital", "note"):
                 s[k] = str(data.get(k) or "")
+            found = str(data.get("city")).strip().lower()
+            s.city = next((c for c in CITIES if c.lower() == found), None)
             if data.get("blood") in GROUPS:
                 s.blood = data["blood"]
             else:
@@ -212,18 +259,18 @@ def request_page(user):
     with st.form("request"):
         st.text_input("Patient name or initials", key="patient")
         st.selectbox("Blood group needed (confirm with the hospital)", GROUPS, key="blood")
-        st.text_input("City", key="city")
+        st.selectbox("City", CITIES, index=None, placeholder="Select a city", key="city")
         st.text_input("Hospital", key="hospital")
         st.number_input("Units", 1, 10, key="units")
         st.selectbox("Urgency", URGENCY, key="urgency")
         st.text_area("Details for donors", key="note")
         if st.form_submit_button("Submit request", type="primary"):
-            if not (s.patient.strip() and s.city.strip() and s.hospital.strip()):
+            if not (s.patient.strip() and s.city and s.hospital.strip()):
                 st.error("Patient, city and hospital are required.")
             else:
                 q("""INSERT INTO requests(owner,patient,blood,city,hospital,units,urgency,note)
                      VALUES(?,?,?,?,?,?,?,?)""",
-                  (user, s.patient, s.blood, s.city.strip(), s.hospital, s.units,
+                  (user, s.patient, s.blood, s.city, s.hospital, s.units,
                    s.urgency, s.note))
                 st.success("Request submitted. Open 'Track requests' to see matching donors.")
 
@@ -245,7 +292,7 @@ def track_page(user):
                 st.button(f"Message {d['name']} ({d['blood']}, {d['city']})",
                           key=f"m{r['id']}-{d['username']}",
                           on_click=open_chat, args=(r["id"], d["username"]))
-                st.code(d["phone"] or "No phone saved", language=None)
+                phone_access(user, d, contact_statuses(user), f"c{r['id']}-{d['username']}")
             if st.button("Write an AI appeal to share", key=f"a{r['id']}"):
                 text = ask_ai("Write a short, calm blood donation appeal in under 70 words. "
                               "Use only the facts given. Invent nothing.",
@@ -326,7 +373,8 @@ else:
     if "go" in st.session_state:
         st.session_state.page = st.session_state.pop("go")
     page = st.sidebar.radio("Menu", ["Donor profile", "Find donors", "Emergency request",
-                                     "Track requests", "Messages"], key="page")
+                                     "Track requests", "Messages",
+                                     "Contact requests"], key="page")
     st.sidebar.caption(f"Signed in as {user}")
     if st.sidebar.button("Sign out"):
         st.session_state.clear()
@@ -339,5 +387,7 @@ else:
         request_page(user)
     elif page == "Track requests":
         track_page(user)
+    elif page == "Contact requests":
+        contacts_page(user)
     else:
         messages_page(user)
