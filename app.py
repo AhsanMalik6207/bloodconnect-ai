@@ -1,15 +1,15 @@
-"""BloodConnect AI: connect blood donors with patients (Streamlit + SQLite + Groq)."""
+"""BloodConnect AI: connect blood donors with patients (Streamlit + Supabase + Groq)."""
 import hashlib
 import json
 import os
 import re
-import sqlite3
 from datetime import date, timedelta
 
+import psycopg2
 import streamlit as st
 from groq import Groq
+from psycopg2.extras import RealDictCursor
 
-DB = "bloodconnect.db"
 MODEL = "openai/gpt-oss-120b"  # open-weight model; "openai/gpt-oss-20b" is faster and cheaper
 GROUPS = ["O-", "O+", "A-", "A+", "B-", "B+", "AB-", "AB+"]
 CAN_RECEIVE = {  # red cell compatibility: patient group -> donor groups
@@ -22,28 +22,39 @@ STATUS = ["Open", "Donor found", "Fulfilled", "Cancelled"]
 
 
 # ---------- Database ----------
-def q(sql, args=()):
-    con = sqlite3.connect(DB, timeout=10)
-    con.row_factory = sqlite3.Row
+def secret(name):
     try:
-        with con:
-            cur = con.execute(sql, args)
-            return cur.fetchall() if cur.description else cur.lastrowid
+        return st.secrets[name]
+    except Exception:
+        return os.environ[name]
+
+
+def q(sql, args=()):
+    con = psycopg2.connect(secret("DATABASE_URL"), cursor_factory=RealDictCursor,
+                           connect_timeout=10)
+    try:
+        with con, con.cursor() as cur:
+            cur.execute(sql.replace("?", "%s"), args)
+            return cur.fetchall() if cur.description else None
     finally:
         con.close()
 
 
+@st.cache_resource
 def init_db():
-    q("CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BLOB, pw BLOB)")
+    q("CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, salt BYTEA, pw BYTEA)")
     q("""CREATE TABLE IF NOT EXISTS donors(username TEXT PRIMARY KEY, name TEXT,
          blood TEXT, city TEXT, last_donation TEXT, available INTEGER, phone TEXT)""")
-    if "phone" not in [c["name"] for c in q("PRAGMA table_info(donors)")]:
-        q("ALTER TABLE donors ADD COLUMN phone TEXT")  # upgrade an older database
-    q("""CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, owner TEXT, patient TEXT,
+    q("""CREATE TABLE IF NOT EXISTS requests(id SERIAL PRIMARY KEY, owner TEXT, patient TEXT,
          blood TEXT, city TEXT, hospital TEXT, units INTEGER, urgency TEXT, note TEXT,
-         status TEXT DEFAULT 'Open', created TEXT DEFAULT CURRENT_TIMESTAMP)""")
-    q("""CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, request_id INTEGER,
-         donor TEXT, sender TEXT, body TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP)""")
+         status TEXT DEFAULT 'Open', created TIMESTAMPTZ DEFAULT now())""")
+    q("""CREATE TABLE IF NOT EXISTS messages(id SERIAL PRIMARY KEY, request_id INTEGER,
+         donor TEXT, sender TEXT, body TEXT, created TIMESTAMPTZ DEFAULT now())""")
+
+
+    # Block Supabase's public Data API; the app's own database login still works
+    for table in ("users", "donors", "requests", "messages"):
+        q(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
 
 
 def hash_pw(password, salt):
@@ -53,10 +64,7 @@ def hash_pw(password, salt):
 # ---------- AI ----------
 def ask_ai(system, user, as_json=False):
     try:
-        try:
-            key = st.secrets["GROQ_API_KEY"]
-        except Exception:
-            key = os.environ["GROQ_API_KEY"]
+        key = secret("GROQ_API_KEY")
         extra = {"response_format": {"type": "json_object"}} if as_json else {}
         res = Groq(api_key=key, timeout=30).chat.completions.create(
             model=MODEL, temperature=0.2, reasoning_effort="low",
@@ -103,7 +111,7 @@ def account_page():
                     return
                 salt = os.urandom(16)
                 q("INSERT INTO users VALUES(?,?,?)", (u, salt, hash_pw(p, salt)))
-            elif not row or hash_pw(p, row[0]["salt"]) != row[0]["pw"]:
+            elif not row or hash_pw(p, bytes(row[0]["salt"])) != bytes(row[0]["pw"]):
                 st.error("Wrong username or password.")
                 return
             st.session_state.user = u
@@ -133,7 +141,10 @@ def donor_page(user):
             elif not (name.strip() and city.strip() and consent):
                 st.error("Enter your name and city, and tick the consent box.")
             else:
-                q("INSERT OR REPLACE INTO donors VALUES(?,?,?,?,?,?,?)",
+                q("""INSERT INTO donors VALUES(?,?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
+                     name=EXCLUDED.name, blood=EXCLUDED.blood, city=EXCLUDED.city,
+                     last_donation=EXCLUDED.last_donation, available=EXCLUDED.available,
+                     phone=EXCLUDED.phone""",
                   (user, name.strip(), blood, city.strip(),
                    last.isoformat() if donated else None, int(available), phone))
                 st.success("Profile saved.")
