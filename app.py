@@ -1,5 +1,6 @@
 """BloodConnect AI: connect blood donors with patients (Streamlit + Supabase + Groq)."""
 import hashlib
+import html
 import json
 import os
 import re
@@ -163,6 +164,42 @@ def contacts_page(user):
             report_button(user, r["requester"], f"cr{r['requester']}")
 
 
+# ---------- Design ----------
+CSS = """<style>
+@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&display=swap');
+h1, h2, h3, .hero, .card, .step {font-family: 'Poppins', sans-serif;}
+.block-container {max-width: 820px; padding-top: 3.5rem;}
+.hero {background: linear-gradient(135deg,#8E0E1E,#E5383B); color:#fff; padding:28px;
+  border-radius:20px; margin-bottom:18px; box-shadow:0 10px 30px rgba(200,16,46,.3);}
+.hero b {font-size:2rem; display:block;}
+.card {display:flex; gap:14px; align-items:center; padding:14px 16px; margin:6px 0;
+  border-radius:14px; border:1px solid rgba(200,16,46,.25); background:rgba(200,16,46,.06);}
+.badge {min-width:52px; height:52px; border-radius:50%; background:#C8102E; color:#fff;
+  display:flex; align-items:center; justify-content:center; font-weight:700;}
+.card small {display:block; opacity:.7;}
+.tag {margin-left:auto; font-size:.75rem; padding:3px 10px; border-radius:20px;
+  border:1px solid #C8102E;}
+.steps {display:flex; flex-wrap:wrap; gap:10px; margin:14px 0;}
+.step {flex:1 1 180px; padding:16px; border-radius:14px; border-top:4px solid #C8102E;
+  background:rgba(128,128,128,.08);}
+[data-testid="stMetric"] {padding:14px; border-radius:14px; background:rgba(200,16,46,.08);}
+[data-testid="stForm"] {border-radius:16px;}
+.stButton button, .stFormSubmitButton button {border-radius:30px; font-weight:600;}
+button[kind="primary"], button[kind="primaryFormSubmit"] {background:#C8102E;
+  border-color:#C8102E; color:#fff;}
+[data-testid="stSidebar"] {border-right:3px solid #C8102E;}
+</style>"""
+ICONS = {"Home": "🏠", "Donor profile": "❤️", "Find donors": "🔍",
+         "Emergency request": "🚨", "Track requests": "📍", "Contact requests": "📞"}
+
+
+def card(title, blood, subtitle, tag=""):
+    title, subtitle, tag = (html.escape(str(x)) for x in (title, subtitle, tag))
+    badge = f'<span class="tag">{tag}</span>' if tag else ""
+    st.markdown(f'<div class="card"><div class="badge">{blood}</div><div><b>{title}</b>'
+                f'<small>{subtitle}</small></div>{badge}</div>', unsafe_allow_html=True)
+
+
 # ---------- Pages ----------
 def account_page():
     st.subheader("Sign in or create an account")
@@ -237,8 +274,7 @@ def search_page():
     for d in donors:
         with st.container(border=True):
             recent = d["last_donation"] and d["last_donation"] > cutoff
-            st.text(f"{d['name']}  |  {d['blood']}  |  {d['city']}"
-                    + ("  |  Donated recently" if recent else ""))
+            card(d["name"], d["blood"], d["city"], "Donated recently" if recent else "")
             phone_access(user, d, statuses, f"f{d['username']}")
 
 
@@ -305,7 +341,7 @@ def track_page(user):
             donors = find_donors(r["blood"], r["city"], exclude=user)
             st.write(f"**Smart matches: {len(donors)}**")
             for d in donors[:10]:
-                st.text(f"{d['name']} ({d['blood']}, {d['city']})")
+                card(d["name"], d["blood"], d["city"])
                 phone_access(user, d, contact_statuses(user), f"c{r['id']}-{d['username']}")
             if st.button("Write an AI appeal to share", key=f"a{r['id']}"):
                 text = ask_ai("Write a short, calm blood donation appeal in under 70 words. "
@@ -324,8 +360,9 @@ def track_page(user):
                   AND lower(city)=lower(?) ORDER BY id DESC""", (user, me[0]["city"])):
         if me[0]["blood"] in CAN_RECEIVE[r["blood"]]:
             with st.container(border=True):
-                st.text(f"{r['urgency']}: {r['blood']}, {r['units']} unit(s)\n"
-                        f"{r['hospital']}, {r['city']}\n{r['note']}")
+                card(r["hospital"], r["blood"], f"{r['city']}, {r['units']} unit(s)",
+                     r["urgency"])
+                st.text(r["note"] or "")
                 if st.button("I can help: share my number", key=f"h{r['id']}"):
                     q("""INSERT INTO contacts VALUES(?,?,'Accepted')
                          ON CONFLICT(requester, donor) DO UPDATE SET status='Accepted'""",
@@ -354,6 +391,12 @@ def home_page(user):
     b1, b2 = st.columns(2)
     b1.button("I need blood", type="primary", on_click=go, args=("Emergency request",))
     b2.button("I want to donate", on_click=go, args=("Donor profile",))
+    steps = [("1. Register", "Create your donor profile."),
+             ("2. Search", "Find donors or post a request."),
+             ("3. Connect", "Share numbers safely and save a life.")]
+    st.markdown('<div class="steps">' + "".join(
+        f'<div class="step"><b>{t}</b><br>{d}</div>' for t, d in steps) + "</div>",
+        unsafe_allow_html=True)
     waiting = pending_count(user)
     if waiting:
         st.warning(f"{waiting} contact request(s) are waiting for your reply.")
@@ -413,8 +456,10 @@ except psycopg2.OperationalError:
         st.error("Cannot connect to the database. Check the password and pooler string, "
                  "and that your Supabase project is not paused.")
     st.stop()
-st.title("🩸 BloodConnect AI")
-st.caption("Find donors faster. Hospitals must test and crossmatch all blood before use.")
+st.markdown(CSS, unsafe_allow_html=True)
+st.markdown('<div class="hero"><b>🩸 BloodConnect AI</b>Give blood, save lives. '
+            'Find the right donor faster.</div>', unsafe_allow_html=True)
+st.caption("Hospitals must test and crossmatch all blood before use.")
 
 user = st.session_state.get("user")
 if not user:
@@ -424,7 +469,8 @@ else:
         st.session_state.page = st.session_state.pop("go")
     page = st.sidebar.radio("Menu", ["Home", "Donor profile", "Find donors", "Emergency request",
                                      "Track requests",
-                                     "Contact requests"], key="page")
+                                     "Contact requests"], key="page",
+                            format_func=lambda p: f"{ICONS[p]}  {p}")
     st.sidebar.caption(f"Signed in as {user}")
     waiting = pending_count(user)
     if waiting:
